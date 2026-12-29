@@ -1,0 +1,121 @@
+/// What the file manager asks of Windows itself: opening files, and copy, move and delete with
+/// Explorer's own progress, conflict prompts, undo and Recycle Bin.
+namespace file_manager
+
+@derive(Copy, Eq) pub enum ShellError { Cancelled, Failed { code: u32 } }
+
+pub service Shell {
+    /// Opens `path` with its default program.
+    fn open(path: str) fails { ShellError }
+    /// Sends `paths` to the Recycle Bin.
+    fn recycle(paths: Vec<str>) fails { ShellError }
+    /// Copies `paths` into `dir`; copying into the same folder makes "- Copy" names.
+    fn copy(paths: Vec<str>, dir: str) fails { ShellError }
+    fn move_to(paths: Vec<str>, dir: str) fails { ShellError }
+    /// Bit `i` is set when drive `A + i` exists.
+    fn drives() -> u32
+}
+
+/// `SHFILEOPSTRUCTW`. The two path lists are addresses of buffers the caller keeps alive.
+@repr(C) @derive(Copy)
+struct FileOp {
+    hwnd: u64
+    func: u32
+    src: u64
+    dst: u64
+    flags: u16
+    aborted: i32
+    mappings: u64
+    title: u64
+}
+
+extern service Win32 {
+    fn shell_execute(hwnd: u64, @ptr verb: [u16], @ptr file: [u16], args: u64, dir: u64, show: i32) -> u64 = "ShellExecuteW"
+    fn file_operation(mut op: FileOp) -> i32 = "SHFileOperationW"
+    fn active_window() -> u64 = "GetActiveWindow"
+    fn logical_drives() -> u32 = "GetLogicalDrives"
+    /// Appending "" changes nothing and returns the buffer's address, which `FileOp` needs.
+    fn append(@ptr mut into: [u16], @ptr text: [u16]) -> u64 = "lstrcatW"
+}
+
+const FO_MOVE: u32 = 1
+const FO_COPY: u32 = 2
+const FO_DELETE: u32 = 3
+const FOF_RENAMEONCOLLISION: u16 = 0x8
+const FOF_NOCONFIRMATION: u16 = 0x10
+const FOF_ALLOWUNDO: u16 = 0x40
+const FOF_NOCONFIRMMKDIR: u16 = 0x200
+/// Warn when something would be deleted for good because the Recycle Bin can't hold it.
+const FOF_WANTNUKEWARNING: u16 = 0x4000
+/// `DE_OPCANCELLED` and `ERROR_CANCELLED`.
+const CANCELLED: [u32; 2] = [0x75, 1223]
+
+priv fn keep<T>(_v: T) {}
+
+/// Each path NUL-terminated, then one more NUL.
+fn path_list(paths: Vec<str>) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for p in paths {
+        for unit in std.utf16.utf8_to_utf16(p) { out.push(unit) }
+        out.push(0)
+    }
+    out.push(0)
+    out
+}
+
+priv fn run_op(func: u32, paths: Vec<str>, dir: str, flags: u16) needs { Win32 } fails { ShellError } {
+    // An empty source list would make the shell act on the current folder.
+    if paths.is_empty() { return }
+    let src = path_list(paths)
+    let dst = path_list([dir.clone()])
+    let none: Vec<u16> = [0]
+    defer keep(src)
+    defer keep(dst)
+    let op = FileOp {
+        hwnd: Win32.active_window(), func
+        src: Win32.append(mut src, none)
+        dst: if dir.is_empty() { 0 } else { Win32.append(mut dst, none) }
+        flags, aborted: 0, mappings: 0, title: 0
+    }
+    let code = Win32.file_operation(mut op).to_u32()
+    if code == CANCELLED[0] || code == CANCELLED[1] || (code == 0 && op.aborted != 0) { fail .Cancelled }
+    if code != 0 { fail .Failed(code) }
+}
+
+pub layer Shell.Windows: Shell needs { Win32 } {
+    fn open(path: str) fails { ShellError } {
+        let verb = path_list(["open"])
+        let file = path_list([path.clone()])
+        let code = Win32.shell_execute(Win32.active_window(), verb, file, 0, 0, 1)
+        // ShellExecute answers more than 32 on success.
+        if code <= 32 { fail .Failed(code.to_u32()) }
+    }
+    fn recycle(paths: Vec<str>) fails { ShellError } {
+        run_op(FO_DELETE, paths, "", FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING)?
+    }
+    fn copy(paths: Vec<str>, dir: str) fails { ShellError } {
+        if paths.is_empty() { return }
+        let same = match parent(paths[0]) { .Some(from) => std.text.eq_fold(from, dir), .None => false }
+        let extra = if same { FOF_RENAMEONCOLLISION } else { 0 }
+        run_op(FO_COPY, paths, dir, FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | extra)?
+    }
+    fn move_to(paths: Vec<str>, dir: str) fails { ShellError } {
+        run_op(FO_MOVE, paths, dir, FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR)?
+    }
+    fn drives() -> u32 { Win32.logical_drives() }
+}
+
+pub fn shell_text(e: ShellError) -> str {
+    match e {
+        .Cancelled => "Cancelled"
+        .Failed(code) => match code {
+            2 | 3 => "File not found"
+            5 | 0x78 => "Access denied"
+            31 => "No program is set to open this file type"
+            0x71 => "Source and destination are the same"
+            0x7D | 0x76 => "Can't put a folder inside itself"
+            0x79 | 0x7C => "Path is too long or invalid"
+            _ => "Windows reported error $code"
+        }
+    }
+}

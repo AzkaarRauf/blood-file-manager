@@ -1,0 +1,438 @@
+/// Draws the state. Nothing here changes it: clicks and keys become messages.
+namespace file_manager
+
+const BAR_H: f32 = 52.0
+const TOOLS_H: f32 = 40.0
+const HEAD_H: f32 = 28.0
+const STATUS_H: f32 = 28.0
+const SIDE_W: f32 = 184.0
+const WHEN_W: f32 = 140.0
+const KIND_W: f32 = 110.0
+const SIZE_W: f32 = 84.0
+const MENU_W: f32 = 200.0
+const MENU_ROW: f32 = 28.0
+
+struct Look {
+    bg: ui.Color
+    side: ui.Color
+    panel: ui.Color
+    line: ui.Color
+    text: ui.Color
+    muted: ui.Color
+    subtle: ui.Color
+    accent: ui.Color
+    folder: ui.Color
+    danger: ui.Color
+}
+
+fn look() -> Look {
+    Look {
+        bg: ui.Color.from_rgb(0x16181d, 1.0)
+        side: ui.Color.from_rgb(0x111317, 1.0)
+        panel: ui.Color.from_rgb(0x21242b, 1.0)
+        line: ui.Color.from_rgb(0x2b2f38, 1.0)
+        text: ui.Color.from_rgb(0xe8eaee, 1.0)
+        muted: ui.Color.from_rgb(0xa3a9b5, 1.0)
+        subtle: ui.Color.from_rgb(0x747b89, 1.0)
+        accent: ui.Color.from_rgb(0x5b9cf5, 1.0)
+        folder: ui.Color.from_rgb(0xe9b44c, 1.0)
+        danger: ui.Color.from_rgb(0xf07178, 1.0)
+    }
+}
+
+/// How tall the list is in a window `h` points tall.
+pub fn list_height(h: f32) -> f32 {
+    let left = h - BAR_H - TOOLS_H - HEAD_H - STATUS_H - 1.0
+    if left > ROW_H { left } else { ROW_H }
+}
+
+fn sized(pt: f32, face: u8, color: ui.Color) -> ui.Style {
+    ui.Style { font: ui.Font.sized(pt, face), color: .Some(color) }
+}
+
+fn symbol(mut v: ui.View<Msg>, name: str, pt: f32, tint: ui.Color) {
+    v.icon("icon", name, ui.Size { w: 18.0, h: 18.0 }, ui.IconSpec { pt_size: pt, tint: .Color(tint) })
+}
+
+/// A square icon button. When it can't be used it is dimmed and sends nothing.
+fn icon_button(mut v: ui.View<Msg>, key: str, label: str, icon: str, on: bool, move msg: Msg) {
+    let c = look()
+    let base = ui.Style { radius: 6.0, pad: ui.Insets.all(7.0), opacity: if on { 1.0 } else { 0.35 } }
+    let st = v.style(if on { ui.Style { hover_bg: .Some(c.line), ..base } } else { base })
+    v.row(key, ui.Box { style: st, w: .Fixed(32.0), h: .Fixed(32.0), align: .Center }) { mut v =>
+        if on { v.on_click(move msg) }
+        v.describe_label(label)
+        symbol(mut v, icon, 14.0, c.text)
+    }
+}
+
+/// A labelled button for the action strip.
+fn tool(mut v: ui.View<Msg>, key: str, icon: str, on: bool, move msg: Msg) {
+    let c = look()
+    let base = ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 4.0), opacity: if on { 1.0 } else { 0.35 } }
+    let st = v.style(if on { ui.Style { hover_bg: .Some(c.line), ..base } } else { base })
+    let text = v.style(sized(12.5, ui.FACE_REGULAR, c.text))
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Fixed(28.0), gap: 5.0, align: .Center }) { mut v =>
+        if on { v.on_click(move msg) }
+        symbol(mut v, icon, 13.0, c.muted)
+        v.text("label", key, text)
+    }
+}
+
+fn field_style(mut v: ui.View<Msg>, id: ui.Id) -> ui.StyleId {
+    let c = look()
+    v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 6.0), radius: 6.0, focus_for: id
+        bg: .Some(c.side), color: .Some(c.text), border_w: 1.0, border: .Some(c.line)
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+    })
+}
+
+fn draw_crumbs(s: State, mut v: ui.View<Msg>) {
+    let c = look()
+    let st = v.style(ui.Style {
+        radius: 6.0, bg: .Some(c.side), border_w: 1.0, border: .Some(c.line)
+        pad: ui.Insets.xy(4.0, 2.0), clip_children: true
+    })
+    let part = v.style(ui.Style { radius: 4.0, pad: ui.Insets.xy(6.0, 4.0), hover_bg: .Some(c.line), ..sized(13.0, ui.FACE_REGULAR, c.text) })
+    let sep = v.style(sized(13.0, ui.FACE_REGULAR, c.subtle))
+    let all = crumbs(s.path)
+    // Long paths keep their end, the part that says where you are.
+    let first = all.len().saturating_sub(4)
+    v.row("crumbs", ui.Box { style: st, h: .Fixed(34.0), align: .Center }) { mut v =>
+        if first > 0 { v.button_styled("more", "...", part, .Go(all[first - 1].path.clone())) }
+        for i in first..all.len() {
+            if i > 0 { v.text("sep$i", "\u{203A}", sep) }
+            v.button_styled("part$i", all[i].label, part, .Go(all[i].path.clone()))
+        }
+        let rest = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("rest", ui.Box { style: rest, w: .Fill, h: .Fill })
+        v.on_click(.EditAddress)
+        v.describe_label("Edit path")
+    }
+}
+
+fn draw_bar(s: State, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 9.0) })
+    v.row("bar", ui.Box { style: st, h: .Fixed(BAR_H), gap: 4.0, align: .Center }) { mut v =>
+        icon_button(mut v, "back", "Back", "arrow.left", !s.back.is_empty(), .Back)
+        icon_button(mut v, "forward", "Forward", "arrow.right", !s.forward.is_empty(), .Forward)
+        icon_button(mut v, "up", "Up", "arrow.up", parent(s.path) is .Some(_), .Up)
+        icon_button(mut v, "reload", "Reload", "arrow.clockwise", true, .Reload)
+        if s.editing_address {
+            let st = field_style(mut v, address_id())
+            v.text_field("address", "Path", s.address, ui.FieldSpec { style: st }) { move change => .Address(move change) }
+        } else { draw_crumbs(s, mut v) }
+        let st = field_style(mut v, filter_id())
+        v.text_field("filter", "Filter (Ctrl+F)", s.filter, ui.FieldSpec { w: .Fixed(200.0), style: st }) { move change => .Filter(move change) }
+    }
+}
+
+fn draw_tools(s: State, chosen: u64, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { pad: ui.Insets.xy(8.0, 6.0) })
+    v.row("tools", ui.Box { style: st, h: .Fixed(TOOLS_H), gap: 2.0, align: .Center }) { mut v =>
+        tool(mut v, "New folder", "folder", true, .NewFolder)
+        tool(mut v, "New file", "doc", true, .NewFile)
+        tool(mut v, "Copy", "doc.on.doc", chosen > 0, .Copy)
+        tool(mut v, "Cut", "\u{2702}", chosen > 0, .Cut)
+        tool(mut v, "Paste", "clipboard", !s.clip.is_empty(), .Paste)
+        tool(mut v, "Rename", "pencil", chosen == 1, .Rename)
+        tool(mut v, "Delete", "trash", chosen > 0, .Delete)
+        v.space()
+        tool(mut v, if s.show_hidden { "Hide hidden" } else { "Show hidden" }, if s.show_hidden { "eye.slash" } else { "eye" }, true, .ToggleHidden)
+    }
+}
+
+fn draw_places(s: State, mut v: ui.View<Msg>) {
+    let c = look()
+    let side = v.style(ui.Style { bg: .Some(c.side), pad: ui.Insets.all(8.0) })
+    let plain = ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 5.0), hover_bg: .Some(c.panel) }
+    let idle = v.style(plain)
+    let here = v.style(ui.Style { bg: .Some(c.line), ..plain })
+    let text = v.style(sized(13.0, ui.FACE_REGULAR, c.text))
+    v.scroll("places", ui.Box { style: side, w: .Fixed(SIDE_W), h: .Fill, gap: 2.0 }) { mut v =>
+        for i in 0..s.places.len() {
+            let open = std.text.eq_fold(s.places[i].path, s.path)
+            v.row_ix(i, ui.Box { style: if open { here } else { idle }, h: .Fixed(30.0), gap: 8.0, align: .Center }) { mut v =>
+                v.on_click(.Go(s.places[i].path.clone()))
+                symbol(mut v, s.places[i].icon, 14.0, if open { c.accent } else { c.muted })
+                v.text("label", s.places[i].label, text)
+            }
+        }
+    }
+}
+
+fn heading(mut v: ui.View<Msg>, s: State, label: str, key: SortKey, w: ui.Sizing) {
+    let c = look()
+    let active = s.sort == key
+    let st = v.style(ui.Style { hover_bg: .Some(c.panel), radius: 4.0 })
+    let text = v.style(sized(12.0, ui.FACE_MEDIUM, if active { c.text } else { c.subtle }))
+    v.row(label, ui.Box { style: st, w, h: .Fill, gap: 2.0, align: .Center }) { mut v =>
+        v.on_click(.Sort(key))
+        if key == .Size { v.space() }
+        v.text("label", label, text)
+        if active { symbol(mut v, if s.desc { "chevron.down" } else { "chevron.up" }, 9.0, c.muted) }
+    }
+}
+
+fn icon_of(e: Entry) -> str {
+    if e.dir { return "folder.fill" }
+    match e.kind {
+        "PNG file" | "JPG file" | "JPEG file" | "GIF file" | "WEBP file" | "BMP file" | "SVG file" => "photo"
+        "MP4 file" | "MKV file" | "MOV file" | "AVI file" | "WEBM file" => "video"
+        "MP3 file" | "WAV file" | "FLAC file" | "OGG file" | "M4A file" => "speaker.wave.2"
+        "EXE file" | "MSI file" | "BAT file" | "CMD file" | "PS1 file" | "SH file" => "terminal"
+        "TXT file" | "MD file" | "PDF file" | "DOCX file" | "LOG file" => "doc.text"
+        _ => "doc"
+    }
+}
+
+fn draw_row(s: State, row: u64, mut v: ui.View<Msg>) {
+    let c = look()
+    let at = s.shown[row]
+    let picked = s.entries[at].selected
+    let fill = if picked { ui.Color.over_srgb(c.bg, c.accent, 0.26) } else { c.bg }
+    let st = v.style(ui.Style {
+        bg: .Some(fill), hover_bg: .Some(ui.Color.over_srgb(fill, c.text, 0.05))
+        pad: ui.Insets.xy(12.0, 0.0), opacity: if s.entries[at].hidden { 0.6 } else { 1.0 }
+    })
+    let name = v.style(sized(13.0, ui.FACE_REGULAR, c.text))
+    let info = v.style(sized(12.0, ui.FACE_REGULAR, c.muted))
+    let right = v.style(ui.Style { text_align: .Some(.Right), ..sized(12.0, ui.FACE_REGULAR, c.muted) })
+    v.row_ix(row, ui.Box { style: st, h: .Fixed(ROW_H), gap: 8.0, align: .Center }) { mut v =>
+        symbol(mut v, icon_of(s.entries[at]), 15.0, if s.entries[at].dir { c.folder } else { c.muted })
+        v.text_box("name", s.entries[at].name, .Fill, .Fixed(18.0), name)
+        v.text_box("when", s.entries[at].when, .Fixed(WHEN_W), .Fixed(17.0), info)
+        v.text_box("kind", s.entries[at].kind, .Fixed(KIND_W), .Fixed(17.0), info)
+        v.text_box("size", if s.entries[at].dir { "" } else { size_text(s.entries[at].size) }, .Fixed(SIZE_W), .Fixed(17.0), right)
+    }
+    v.describe_label(s.entries[at].name)
+    // Only presses: a row that took every event would also swallow the list's wheel.
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e =>
+        match e.kind {
+            .Down { button, clicks } => match button {
+                .Left => .Send(.Press { ix: row, clicks, toggle: e.mods.cmd, range: e.mods.shift })
+                .Right => .Send(.Menu { ix: .Some(row), x: e.rect.x + e.x, y: e.rect.y + e.y })
+                _ => .Pass
+            }
+            _ => .Pass
+        }
+    }
+}
+
+fn draw_list(s: State, view_h: f32, mut v: ui.View<Msg>) {
+    let c = look()
+    let n = s.shown.len()
+    // The window may have grown since the last scroll.
+    let scroll = std.num.clamp(s.scroll, 0.0, max_scroll(n, view_h))
+    let first = (scroll / ROW_H).to_u64()
+    let end = std.num.min(first + (view_h / ROW_H).to_u64() + 2, n)
+    let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW_H - scroll, sticky: .None, count: n }
+    v.stack("area", ui.Box { h: .Fixed(view_h) }) { mut v =>
+        v.list("list", ui.Box.fill(), at) { mut v =>
+            for row in first..end { draw_row(s, row, mut v) }
+        }
+        v.on_input { move e =>
+            match e.kind {
+                .Wheel { dy, .. } => .Send(.Wheel { dy, view_h })
+                .Down { button, .. } => match button {
+                    .Right => .Send(.Menu { ix: .None, x: e.rect.x + e.x, y: e.rect.y + e.y })
+                    _ => .Send(.ClearSelection)
+                }
+                _ => .Pass
+            }
+        }
+        if n == 0 {
+            let empty = v.style(ui.Style { text_align: .Some(.Center), pad: ui.Insets.all(40.0), ..sized(13.0, ui.FACE_REGULAR, c.subtle) })
+            v.text("empty", if s.filter.value.is_empty() { "This folder is empty" } else { "Nothing matches the filter" }, empty)
+        }
+        let content = n.to_f32() * ROW_H
+        if content > view_h {
+            let thumb_h = std.num.max(view_h * view_h / content, 28.0)
+            let top = (view_h - thumb_h) * scroll / (content - view_h)
+            let track = v.style(ui.Style { pad: ui.Insets { left: 0.0, top, right: 3.0, bottom: 0.0 } })
+            let thumb = v.style(ui.Style { bg: .Some(c.subtle.with_alpha(0.6)), radius: 3.0 })
+            v.row("track", ui.Box { style: track, h: .Fill }) { mut v =>
+                v.space()
+                v.rect("thumb", ui.Box { style: thumb, w: .Fixed(5.0), h: .Fixed(thumb_h) })
+            }
+        }
+    }
+}
+
+fn draw_status(s: State, chosen: u64, mut v: ui.View<Msg>) {
+    let c = look()
+    let st = v.style(ui.Style { bg: .Some(c.side), pad: ui.Insets.xy(12.0, 0.0) })
+    let text = v.style(sized(12.0, ui.FACE_REGULAR, c.muted))
+    let note = v.style(sized(12.0, ui.FACE_REGULAR, if s.failed { c.danger } else { c.muted }))
+    let bytes: u64 = 0
+    for e in s.entries { if e.selected { bytes += e.size } }
+    let count = items(s.shown.len())
+    v.row("status", ui.Box { style: st, h: .Fixed(STATUS_H), gap: 16.0, align: .Center }) { mut v =>
+        v.text("count", count, text)
+        if chosen > 0 { v.text("chosen", if bytes > 0 { "$chosen selected, ${size_text(bytes)}" } else { "$chosen selected" }, text) }
+        v.space()
+        v.text("note", s.status, note)
+        v.describe_live_polite()
+    }
+}
+
+fn dialog_button(mut v: ui.View<Msg>, label: str, fill: ui.Color, ink: ui.Color, move msg: Msg) {
+    let st = v.style(ui.Style {
+        radius: 6.0, bg: .Some(fill), hover_bg: .Some(ui.Color.over_srgb(fill, ink, 0.12))
+        pad: ui.Insets.xy(16.0, 7.0), ..sized(13.0, ui.FACE_MEDIUM, ink)
+    })
+    v.button_styled(label, label, st, move msg)
+}
+
+fn draw_dialog(s: State, title: str, body: str, action: str, mut v: ui.View<Msg>) {
+    let c = look()
+    let danger = s.modal is .Delete(_)
+    let shade = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0, 0.5)) })
+    let panel = v.style(ui.Style {
+        overlay: true, bg: .Some(c.panel), border_w: 1.0, border: .Some(c.line), radius: 12.0
+        pad: ui.Insets.all(20.0), shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.4
+    })
+    let head = v.style(sized(16.0, ui.FACE_SEMIBOLD, c.text))
+    let text = v.style(sized(13.0, ui.FACE_REGULAR, c.muted))
+    let wrong = v.style(sized(12.0, ui.FACE_REGULAR, c.danger))
+    v.stack("modal", ui.Box { style: shade, h: .Fill }) { mut v =>
+        v.col("center", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("panel", ui.Box { style: panel, w: .Fixed(400.0), gap: 14.0 }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, .Cancel)
+                v.key(.Enter, ui.Mods {}, .Submit)
+                v.text("title", title, head)
+                if danger { v.text("body", body, text) } else {
+                    let st = field_style(mut v, input_id())
+                    v.text_field("input", "Name", s.input, ui.FieldSpec { style: st }) { move change => .Input(move change) }
+                }
+                if !s.input_error.is_empty() { v.text("error", s.input_error, wrong) }
+                v.row("buttons", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.space()
+                    dialog_button(mut v, "Cancel", c.line, c.text, .Cancel)
+                    dialog_button(mut v, action, if danger { c.danger } else { c.accent }, c.side, .Submit)
+                }
+            }
+        }
+    }
+}
+
+fn menu_item(mut v: ui.View<Msg>, label: str, hint: str, move msg: Msg) {
+    let c = look()
+    let st = v.style(ui.Style { radius: 5.0, pad: ui.Insets.xy(10.0, 0.0), hover_bg: .Some(c.line) })
+    let text = v.style(sized(13.0, ui.FACE_REGULAR, c.text))
+    let keys = v.style(sized(12.0, ui.FACE_REGULAR, c.subtle))
+    v.row(label, ui.Box { style: st, h: .Fixed(MENU_ROW), align: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.text("label", label, text)
+        v.space()
+        v.text("hint", hint, keys)
+    }
+}
+
+fn draw_menu(s: State, chosen: u64, x: f32, y: f32, on_item: bool, mut v: ui.View<Msg>) {
+    let c = look()
+    let rows: f32 = if on_item { if chosen == 1 { 5.0 } else { 4.0 } } else { if s.clip.is_empty() { 3.0 } else { 4.0 } }
+    let tall = rows * MENU_ROW + 10.0
+    let size = v.vp()
+    let left = std.num.max(std.num.min(x, size.w - MENU_W - 4.0), 0.0)
+    let top = std.num.max(std.num.min(y, size.h - tall - 4.0), 0.0)
+    let layer = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.clear()) })
+    let place = v.style(ui.Style { pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } })
+    let panel = v.style(ui.Style {
+        overlay: true, bg: .Some(c.panel), border_w: 1.0, border: .Some(c.line), radius: 8.0
+        pad: ui.Insets.all(5.0), shadow_blur: 20.0, shadow_dy: 6.0, shadow_alpha: 0.4
+    })
+    v.stack("menu", ui.Box { style: layer, h: .Fill }) { mut v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("away", ui.Box { style: clear, h: .Fill })
+        v.on_input { move e => if e.kind is .Down { .. } { .Send(.Cancel) } else { .Pass } }
+        v.decorative()
+        v.key(.Escape, ui.Mods {}, .Cancel)
+        v.col("place", ui.Box { style: place, h: .Fill }) { mut v =>
+            v.col("panel", ui.Box { style: panel, w: .Fixed(MENU_W) }) { mut v =>
+                if on_item {
+                    menu_item(mut v, "Open", "Enter", .OpenSelected)
+                    menu_item(mut v, "Copy", "Ctrl+C", .Copy)
+                    menu_item(mut v, "Cut", "Ctrl+X", .Cut)
+                    if chosen == 1 { menu_item(mut v, "Rename", "F2", .Rename) }
+                    menu_item(mut v, "Delete", "Del", .Delete)
+                } else {
+                    menu_item(mut v, "New folder", "Ctrl+Shift+N", .NewFolder)
+                    menu_item(mut v, "New file", "Ctrl+N", .NewFile)
+                    if !s.clip.is_empty() { menu_item(mut v, "Paste", "Ctrl+V", .Paste) }
+                    menu_item(mut v, "Reload", "F5", .Reload)
+                }
+            }
+        }
+    }
+}
+
+fn shortcuts(s: State, view_h: f32, mut v: ui.View<Msg>) {
+    // Ctrl arrives as `cmd` on Windows.
+    let ctrl = ui.Mods { cmd: true }
+    let page = (view_h / ROW_H).to_i64()
+    let all = s.shown.len().to_i64()
+    let steps: [(ui.KeyIn, i64); 6] = [(.Up, -1), (.Down, 1), (.PageUp, 0 - page), (.PageDown, page), (.Home, 0 - all), (.End, all)]
+    for step in steps {
+        v.key(step.0, ui.Mods {}, .Move { by: step.1, extend: false, view_h })
+        v.key(step.0, ui.Mods { shift: true }, .Move { by: step.1, extend: true, view_h })
+    }
+    v.key(.Enter, ui.Mods {}, if s.editing_address { .Submit } else { .OpenSelected })
+    v.key(.Escape, ui.Mods {}, .Cancel)
+    v.key(.Backspace, ui.Mods {}, .Up)
+    v.key(.Up, ui.Mods { opt: true }, .Up)
+    v.key(.Left, ui.Mods { opt: true }, .Back)
+    v.key(.Right, ui.Mods { opt: true }, .Forward)
+    v.key(.Delete, ui.Mods {}, .Delete)
+    v.key(.F(2), ui.Mods {}, .Rename)
+    v.key(.F(5), ui.Mods {}, .Reload)
+    v.key(.Char('a'), ctrl, .SelectAll)
+    v.key(.Char('c'), ctrl, .Copy)
+    v.key(.Char('x'), ctrl, .Cut)
+    v.key(.Char('v'), ctrl, .Paste)
+    v.key(.Char('f'), ctrl, .FocusFilter)
+    v.key(.Char('l'), ctrl, .EditAddress)
+    v.key(.Char('h'), ctrl, .ToggleHidden)
+    v.key(.Char('n'), ctrl, .NewFile)
+    v.key(.Char('n'), ui.Mods { cmd: true, shift: true }, .NewFolder)
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let c = look()
+    let view_h = list_height(v.height())
+    let chosen = s.selected_count()
+    let root = v.style(ui.Style { bg: .Some(c.bg) })
+    let line = v.style(ui.Style { bg: .Some(c.line) })
+    let head = v.style(ui.Style { pad: ui.Insets.xy(12.0, 0.0) })
+    v.stack("root", ui.Box { style: root, h: .Fill }) { mut v =>
+        shortcuts(s, view_h, mut v)
+        v.col("page", ui.Box { h: .Fill }) { mut v =>
+            draw_bar(s, mut v)
+            v.rect("line", ui.Box { style: line, h: .Fixed(1.0) })
+            v.row("body", ui.Box { h: .Fill }) { mut v =>
+                draw_places(s, mut v)
+                v.col("main", ui.Box { h: .Fill }) { mut v =>
+                    draw_tools(s, chosen, mut v)
+                    v.row("head", ui.Box { style: head, h: .Fixed(HEAD_H), gap: 8.0, align: .Center }) { mut v =>
+                        heading(mut v, s, "Name", .Name, .Fill)
+                        heading(mut v, s, "Modified", .Modified, .Fixed(WHEN_W))
+                        heading(mut v, s, "Type", .Kind, .Fixed(KIND_W))
+                        heading(mut v, s, "Size", .Size, .Fixed(SIZE_W))
+                    }
+                    draw_list(s, view_h, mut v)
+                }
+            }
+            draw_status(s, chosen, mut v)
+        }
+        match s.modal {
+            .None => {}
+            .NewFolder => draw_dialog(s, "New folder", "", "Create", mut v)
+            .NewFile => draw_dialog(s, "New file", "", "Create", mut v)
+            .Rename(_) => draw_dialog(s, "Rename", "", "Rename", mut v)
+            .Delete(count) => draw_dialog(s, "Delete ${items(count)}?", "You can restore from the Recycle Bin.", "Delete", mut v)
+            .Menu { x, y, on_item } => draw_menu(s, chosen, x, y, on_item, mut v)
+        }
+    }
+}

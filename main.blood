@@ -1,0 +1,50 @@
+/// A file manager for Windows: `blood run` opens it, or pass a folder to start in.
+namespace file_manager
+
+/// Opens the folder named by the first argument, else the home folder.
+fn start() -> State needs { std.sys.Fs, std.sys.Clock, std.sys.Env, Shell } {
+    let s = State {}
+    s.places = find_places()
+    let home = std.sys.home_dir() ?? "C:\\"
+    let args = std.os.args()
+    if args.len() > 0 { s.go(std.path.resolve(args[0]) ?? args[0].clone()) }
+    if s.path.is_empty() {
+        let problem = s.status.clone()
+        s.go(home)
+        if !problem.is_empty() { s.complain(problem) }
+    }
+    s
+}
+
+/// The loop of `ui.Window.run_with`, written out: Blood 0.0.26 refuses to pass that function an
+/// `on` block that needs services, and `update` needs the file system.
+fn run() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env, Shell } {
+    let window = ui.Window.open(1000.0, 660.0, "Files", .Dark, .Standard { min_w_pt: 900.0, min_h_pt: 400.0 })
+    if !window.is_open() { return 2 }
+    defer window.close()
+    let scene = ui.Scene.new<Msg>(1000.0, 660.0)
+    let s = start()
+    let (driver, pump) = ui.engine.RunDriver.begin(mut window, mut scene, 16)
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                draw(s, mut scene.draft)
+                let (next_driver, next_pump) = ui.engine.RunDriver.after_draw(move driver, mut window, mut scene, 16)
+                driver = move next_driver
+                pump = move next_pump
+            }
+            .On { msg } => {
+                let cmds = ui.dispatch_prepare(mut scene)
+                let after = update(mut s, move msg, move cmds)
+                ui.dispatch_enqueue(mut scene, move after)
+                pump = driver.after_on(mut scene)
+            }
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    provide { ui.WindowHost, Win32, Shell.Windows } { run() }
+}

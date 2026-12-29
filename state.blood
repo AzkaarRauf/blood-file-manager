@@ -1,0 +1,454 @@
+/// The app's state, its messages, and `update`, which turns one into the next.
+namespace file_manager
+
+pub const ROW_H: f32 = 30.0
+
+pub struct Place { pub label: str, pub path: str, pub icon: str }
+
+pub enum Modal {
+    None
+    NewFolder
+    NewFile
+    Rename { old: str }
+    Delete { count: u64 }
+    Menu { x: f32, y: f32, on_item: bool }
+}
+
+pub enum Msg {
+    Go { path: str }
+    Back
+    Forward
+    Up
+    Reload
+    /// Every two seconds: reload when something else changed the folder.
+    Tick
+    Press { ix: u64, clicks: u32, toggle: bool, range: bool }
+    Menu { ix: Option<u64>, x: f32, y: f32 }
+    ClearSelection
+    /// Keyboard movement by `by` rows, in a list `view_h` points tall.
+    Move { by: i64, extend: bool, view_h: f32 }
+    SelectAll
+    OpenSelected
+    Wheel { dy: f32, view_h: f32 }
+    Sort { key: SortKey }
+    ToggleHidden
+    Filter { change: ui.FieldChange }
+    FocusFilter
+    EditAddress
+    Address { change: ui.FieldChange }
+    NewFolder
+    NewFile
+    Rename
+    Delete
+    Input { change: ui.FieldChange }
+    Submit
+    Cancel
+    Copy
+    Cut
+    Paste
+}
+
+pub struct State {
+    pub path: str = ""
+    /// Everything in `path`, sorted.
+    pub entries: Vec<Entry> = []
+    /// Indexes into `entries` that pass the hidden and filter settings: the rows on screen.
+    pub shown: Vec<u64> = []
+    /// Rows in `shown`: where the keyboard is, and where a Shift selection started.
+    pub cursor: u64 = 0
+    pub anchor: u64 = 0
+    pub scroll: f32 = 0.0
+    pub back: Vec<str> = []
+    pub forward: Vec<str> = []
+    pub sort: SortKey = .Name
+    pub desc: bool = false
+    pub show_hidden: bool = false
+    pub filter: ui.TextField = ui.TextField {}
+    pub address: ui.TextField = ui.TextField {}
+    pub editing_address: bool = false
+    pub modal: Modal = .None
+    pub input: ui.TextField = ui.TextField {}
+    pub input_error: str = ""
+    pub clip: Vec<str> = []
+    pub clip_cut: bool = false
+    pub status: str = ""
+    pub failed: bool = false
+    pub places: Vec<Place> = []
+    /// `path`'s own modified time when it was last read.
+    pub stamp: i64 = 0
+    pub ticking: bool = false
+}
+
+pub fn State.say(mut s: State, text: str) { s.status = text.clone(); s.failed = false }
+pub fn State.complain(mut s: State, text: str) { s.status = text.clone(); s.failed = true }
+
+pub fn State.selected_count(s: State) -> u64 {
+    let n: u64 = 0
+    for e in s.entries { if e.selected { n += 1 } }
+    n
+}
+
+pub fn State.selected_paths(s: State) -> Vec<str> {
+    [join(s.path, e.name) for e in s.entries if e.selected]
+}
+
+/// Recomputes the rows after the entries, filter or hidden setting changed. Rows that drop out
+/// are deselected, so an action never touches a file that isn't on screen.
+fn State.refilter(mut s: State) {
+    let needle = std.text.lower(s.filter.value.trim())
+    s.shown.clear()
+    for i in 0..s.entries.len() {
+        let keep = (s.show_hidden || !s.entries[i].hidden) && (needle.is_empty() || s.entries[i].lower.contains(needle))
+        if keep { s.shown.push(i) } else { s.entries[i].selected = false }
+    }
+    if s.cursor >= s.shown.len() { s.cursor = s.shown.len().saturating_sub(1) }
+    if s.anchor >= s.shown.len() { s.anchor = s.cursor }
+}
+
+fn State.resort(mut s: State) {
+    let key = s.sort
+    let desc = s.desc
+    s.entries.sort_by { a, b => compare(a, b, key, desc) }
+}
+
+fn State.select_only(mut s: State, row: u64) {
+    for e in mut s.entries { e.selected = false }
+    if row < s.shown.len() {
+        let at = s.shown[row]
+        s.entries[at].selected = true
+        s.cursor = row
+        s.anchor = row
+    }
+}
+
+fn State.select_range(mut s: State, row: u64) {
+    if row >= s.shown.len() { return }
+    for e in mut s.entries { e.selected = false }
+    let from = if s.anchor < row { s.anchor } else { row }
+    let to = if s.anchor < row { row } else { s.anchor }
+    for i in from..=to {
+        let at = s.shown[i]
+        s.entries[at].selected = true
+    }
+    s.cursor = row
+}
+
+/// Selects the row called `name`, if it is on screen.
+fn State.select_name(mut s: State, name: str) {
+    for row in 0..s.shown.len() {
+        if s.entries[s.shown[row]].name == name {
+            s.select_only(row)
+            return
+        }
+    }
+}
+
+pub fn max_scroll(rows: u64, view_h: f32) -> f32 {
+    let most = rows.to_f32() * ROW_H - view_h
+    if most > 0.0 { most } else { 0.0 }
+}
+
+fn State.reveal_cursor(mut s: State, view_h: f32) {
+    let top = s.cursor.to_f32() * ROW_H
+    if top < s.scroll { s.scroll = top }
+    if top + ROW_H > s.scroll + view_h { s.scroll = top + ROW_H - view_h }
+    if s.scroll < 0.0 { s.scroll = 0.0 }
+}
+
+fn stamp_of(path: str) -> i64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)).ok() { .Some(st) => st.modified.ns, .None => 0 }
+}
+
+/// Reads `path` into the list. On failure the current folder stays as it was.
+fn State.load(mut s: State, path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let stamp = stamp_of(path)
+    try {
+        let fresh = read_dir(path)?
+        s.entries = move fresh
+        s.path = path.clone()
+        s.stamp = stamp
+        s.resort()
+        s.refilter()
+        true
+    } catch {
+        e => { s.complain(io_text(e)); false }
+    }
+}
+
+/// Reads the current folder again, keeping the selection and cursor by name.
+fn State.reload(mut s: State) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let chosen: Set<str> = Set.new()
+    for e in s.entries { if e.selected { let _ = chosen.insert(e.name.clone()) } }
+    let at = if s.cursor < s.shown.len() { s.entries[s.shown[s.cursor]].name.clone() } else { "" }
+    let path = s.path.clone()
+    if !s.load(path) { return false }
+    for e in mut s.entries { e.selected = chosen.contains(e.name) }
+    s.refilter()
+    for row in 0..s.shown.len() { if s.entries[s.shown[row]].name == at { s.cursor = row; s.anchor = row } }
+    true
+}
+
+/// Shows `path` from its top with a clean filter.
+fn State.show(mut s: State, path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let old = s.filter.value.clone()
+    s.filter.set("")
+    if !s.load(path) { s.filter.set(old); return false }
+    s.cursor = 0
+    s.anchor = 0
+    s.scroll = 0.0
+    s.editing_address = false
+    s.say("")
+    true
+}
+
+pub fn State.go(mut s: State, path: str) needs { std.sys.Fs, std.sys.Clock } {
+    let from = s.path.clone()
+    if s.show(path) && !from.is_empty() && from != path {
+        s.back.push(move from)
+        s.forward.clear()
+    }
+}
+
+fn State.go_up(mut s: State) needs { std.sys.Fs, std.sys.Clock } {
+    if parent(s.path) is .Some(up) {
+        let came_from = leaf(s.path)
+        s.go(up)
+        if s.path == up { s.select_name(came_from) }
+    }
+}
+
+fn State.step_history(mut s: State, forward: bool) needs { std.sys.Fs, std.sys.Clock } {
+    let from = s.path.clone()
+    let next = (if forward { try s.forward.pop() } else { try s.back.pop() }).ok()
+    if next is .Some(to) {
+        // A folder deleted since is dropped from the history.
+        if s.show(to) {
+            if forward { s.back.push(move from) } else { s.forward.push(move from) }
+        }
+    }
+}
+
+fn State.open_selected(mut s: State) needs { std.sys.Fs, std.sys.Clock, Shell } {
+    let paths = s.selected_paths()
+    if paths.len() == 1 {
+        for e in s.entries {
+            if e.selected && e.dir { s.go(paths[0]); return }
+        }
+    }
+    let opened: u64 = 0
+    for i in 0..s.entries.len() {
+        if !s.entries[i].selected || s.entries[i].dir { continue }
+        try { Shell.open(join(s.path, s.entries[i].name))?; opened += 1 } catch { e => { s.complain(shell_text(e)); return } }
+    }
+    if opened > 0 { s.say(if opened == 1 { "Opened 1 file" } else { "Opened $opened files" }) }
+}
+
+fn items(n: u64) -> str { if n == 1 { "1 item" } else { "$n items" } }
+
+fn State.paste(mut s: State) needs { std.sys.Fs, std.sys.Clock, Shell } {
+    if s.clip.is_empty() { return }
+    let clip = s.clip.clone()
+    let dir = s.path.clone()
+    let count = items(clip.len())
+    let error = try {
+        if s.clip_cut { Shell.move_to(clip, dir)? } else { Shell.copy(clip, dir)? }
+        ""
+    } catch { e => shell_text(e) }
+    // Even a cancelled operation may have moved some of the files.
+    let _ = s.reload()
+    if !error.is_empty() { s.complain(error); return }
+    if s.clip_cut { s.say("Moved $count"); s.clip.clear() } else { s.say("Copied $count") }
+}
+
+fn State.delete_selected(mut s: State) needs { std.sys.Fs, std.sys.Clock, Shell } {
+    let paths = s.selected_paths()
+    let count = items(paths.len())
+    let error = try { Shell.recycle(paths)?; "" } catch { e => shell_text(e) }
+    let _ = s.reload()
+    if error.is_empty() { s.say("Moved $count to the Recycle Bin") } else { s.complain(error) }
+}
+
+fn State.ask(mut s: State, move modal: Modal, text: str) {
+    s.modal = move modal
+    s.input.set(text)
+    s.input.select_all()
+    s.input_error = ""
+}
+
+/// Runs the open dialog. A problem with the name keeps it open and says why.
+fn State.submit(mut s: State) needs { std.sys.Fs, std.sys.Clock, Shell } {
+    if s.modal is .Delete(_) { s.modal = .None; s.delete_selected(); return }
+    let name = s.input.value.trim()
+    if name_problem(name) is .Some(why) { s.input_error = why; return }
+    let target = join(s.path, name)
+    let error = try {
+        match s.modal {
+            .NewFolder => std.sys.Fs.create_dir_mode(target, 0o777)?
+            .NewFile => {
+                let fd = std.sys.Fs.open(target, .CreateNew)?
+                std.sys.Fs.close(move fd)?
+            }
+            .Rename(old) => {
+                // `rename` replaces its target, so refuse one that exists. Changing only the
+                // case names the same file and is allowed.
+                if name != old {
+                    if !std.text.eq_fold(name, old) && std.sys.Fs.exists(target)? {
+                        fail std.sys.IoError { kind: .Exists, path: target }
+                    }
+                    std.sys.Fs.rename(join(s.path, old), target)?
+                }
+            }
+            _ => {}
+        }
+        ""
+    } catch { e => io_text(e) }
+    if !error.is_empty() { s.input_error = error; return }
+    s.modal = .None
+    if s.reload() { s.say("") }
+    s.select_name(name)
+}
+
+fn State.set_clip(mut s: State, cut: bool) {
+    let paths = s.selected_paths()
+    if paths.is_empty() { return }
+    let count = items(paths.len())
+    s.clip = move paths
+    s.clip_cut = cut
+    s.say(if cut { "Cut $count" } else { "Copied $count to the clipboard" })
+}
+
+fn State.toggle(mut s: State, row: u64) {
+    if row >= s.shown.len() { return }
+    let at = s.shown[row]
+    s.entries[at].selected = !s.entries[at].selected
+    s.cursor = row
+    s.anchor = row
+}
+
+pub fn filter_id() -> ui.Id { ui.key("root").child("page").child("bar").child("filter") }
+pub fn address_id() -> ui.Id { ui.key("root").child("page").child("bar").child("address") }
+pub fn input_id() -> ui.Id { ui.key("root").child("modal").child("center").child("panel").child("input") }
+
+pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
+    needs { std.sys.Fs, std.sys.Clock, Shell } {
+    let interval = std.time.millis(2000)
+    if !s.ticking { s.ticking = true; cmds.after(interval, .Tick) }
+    // Choosing from the context menu closes it.
+    let was_menu = s.modal is .Menu { .. }
+    if was_menu && !(msg is .Tick) { s.modal = .None }
+    match move msg {
+        .Go(path) => s.go(path)
+        .Back => s.step_history(false)
+        .Forward => s.step_history(true)
+        .Up => s.go_up()
+        .Reload => { if s.reload() { s.say("") } }
+        .Tick => {
+            cmds.after(interval, .Tick)
+            if s.modal is .None && stamp_of(s.path) != s.stamp { let _ = s.reload() }
+        }
+        .Press { ix, clicks, toggle, range } => {
+            if range { s.select_range(ix) } else if toggle { s.toggle(ix) } else if ix < s.shown.len() { s.select_only(ix) }
+            if clicks == 2 && !toggle && !range { s.open_selected() }
+        }
+        .Menu { ix, x, y } => {
+            if ix is .Some(row) {
+                if row < s.shown.len() && !s.entries[s.shown[row]].selected { s.select_only(row) }
+            } else { for e in mut s.entries { e.selected = false } }
+            s.modal = .Menu { x, y, on_item: ix is .Some(_) }
+        }
+        .ClearSelection => { for e in mut s.entries { e.selected = false } }
+        .Move { by, extend, view_h } => {
+            if !s.shown.is_empty() {
+                let last = s.shown.len().to_i64() - 1
+                let to = std.num.clamp(s.cursor.to_i64().saturating_add(by), 0, last)
+                // The first arrow key selects the row the cursor is already on.
+                if s.selected_count() == 0 && (by == 1 || by == -1) { to = s.cursor.to_i64() }
+                if extend { s.select_range(to.to_u64()) } else { s.select_only(to.to_u64()) }
+                s.reveal_cursor(view_h)
+            }
+        }
+        .SelectAll => { for row in s.shown { s.entries[row].selected = true } }
+        .OpenSelected => s.open_selected()
+        .Wheel { dy, view_h } => {
+            s.scroll = std.num.clamp(s.scroll + dy, 0.0, max_scroll(s.shown.len(), view_h))
+        }
+        .Sort(key) => {
+            s.desc = key == s.sort && !s.desc
+            s.sort = key
+            s.resort()
+            s.refilter()
+        }
+        .ToggleHidden => { s.show_hidden = !s.show_hidden; s.refilter() }
+        .Filter(change) => {
+            let _ = s.filter.apply_change(change)
+            s.cursor = 0
+            s.anchor = 0
+            s.scroll = 0.0
+            s.refilter()
+        }
+        .FocusFilter => cmds.focus(filter_id())
+        .EditAddress => {
+            s.editing_address = true
+            s.address.set(s.path)
+            s.address.select_all()
+            cmds.focus(address_id())
+        }
+        .Address(change) => { let _ = s.address.apply_change(change) }
+        .NewFolder => { s.ask(.NewFolder, "New folder"); cmds.focus(input_id()) }
+        .NewFile => { s.ask(.NewFile, "New file.txt"); cmds.focus(input_id()) }
+        .Rename => {
+            if s.selected_count() == 1 {
+                let old = leaf(s.selected_paths()[0])
+                s.ask(.Rename(old.clone()), old)
+                cmds.focus(input_id())
+            }
+        }
+        .Delete => {
+            let count = s.selected_count()
+            if count > 0 { s.ask(.Delete(count), "") }
+        }
+        .Input(change) => { let _ = s.input.apply_change(change); s.input_error = "" }
+        .Submit => {
+            if s.editing_address && s.modal is .None {
+                let to = s.address.value.trim()
+                if !to.is_empty() { s.go(std.path.normalize(to)) }
+            } else { s.submit() }
+        }
+        .Cancel => {
+            if !was_menu {
+                if !(s.modal is .None) { s.modal = .None }
+                else if s.editing_address { s.editing_address = false }
+                else if !s.filter.value.is_empty() { s.filter.set(""); s.refilter() }
+                else { for e in mut s.entries { e.selected = false } }
+            }
+        }
+        .Copy => s.set_clip(false)
+        .Cut => s.set_clip(true)
+        .Paste => s.paste()
+    }
+    move cmds
+}
+
+/// The home folders that exist, then every drive.
+pub fn find_places() -> Vec<Place> needs { std.sys.Fs, std.sys.Env, Shell } {
+    let out: Vec<Place> = []
+    if std.sys.home_dir() is .Some(home) {
+        out.push(Place { label: "Home", path: home.clone(), icon: "house" })
+        let known: [(str, str); 6] = [
+            ("Desktop", "display"), ("Documents", "doc.text"), ("Downloads", "square.and.arrow.down"),
+            ("Pictures", "photo"), ("Music", "speaker.wave.2"), ("Videos", "video"),
+        ]
+        for k in known {
+            let path = join(home, k.0)
+            if (try std.sys.Fs.exists(path)).ok() ?? false { out.push(Place { label: k.0.clone(), path: move path, icon: k.1.clone() }) }
+        }
+    }
+    let bits = Shell.drives()
+    for i in 0..26u32 {
+        if (bits >> i) & 1 == 1 {
+            let drive = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[i.to_u64()..i.to_u64() + 1].clone()
+            out.push(Place { label: "$drive:", path: "$drive:\\", icon: "\u{1F5B4}" })
+        }
+    }
+    out
+}

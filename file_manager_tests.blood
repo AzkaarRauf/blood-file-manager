@@ -1,0 +1,297 @@
+namespace file_manager
+
+/// `Shell` over whatever `Fs` the test provides. "Recycling" moves files to `/bin`.
+layer Shell.Fake: Shell needs { std.sys.Fs } {
+    fn open(path: str) fails { ShellError } {
+        std.sys.write_text("/opened", path) catch { _ => fail .Failed(5) }
+    }
+    fn recycle(paths: Vec<str>) fails { ShellError } { move_all(paths, "/bin")? }
+    fn copy(paths: Vec<str>, dir: str) fails { ShellError } {
+        for p in paths {
+            let _ = std.sys.Fs.copy_file_with(p, join(dir, leaf(p)), std.sys.CopyOptions {}) catch { _ => fail .Failed(5) }
+        }
+    }
+    fn move_to(paths: Vec<str>, dir: str) fails { ShellError } { move_all(paths, dir)? }
+    fn drives() -> u32 { 0b1100 }
+}
+
+priv fn move_all(paths: Vec<str>, dir: str) needs { std.sys.Fs } fails { ShellError } {
+    for p in paths { std.sys.Fs.rename(p, join(dir, leaf(p))) catch { _ => fail .Failed(5) } }
+}
+
+/// `/w` holds folders `docs` and `Art`, files `b.txt` (3 bytes), `a.md` (5) and hidden `.env`.
+priv fn sample() -> State needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for d in ["/w/docs", "/w/Art", "/bin"] { std.sys.Fs.make_dir_all(d)? }
+    std.sys.write_text("/w/b.txt", "bbb")?
+    std.sys.write_text("/w/a.md", "aaaaa")?
+    std.sys.write_text("/w/.env", "x")?
+    std.sys.write_text("/w/docs/inner.txt", "hi")?
+    let s = State {}
+    s.go("/w")
+    s
+}
+
+priv fn send(mut s: State, move msg: Msg) needs { std.sys.Fs, std.sys.Clock, Shell } {
+    let _ = update(mut s, move msg, ui.Cmds.new<Msg>())
+}
+
+priv fn click(ix: u64) -> Msg { .Press { ix, clicks: 1, toggle: false, range: false } }
+
+priv fn names(s: State) -> str {
+    std.text.join([s.entries[i].name.clone() for i in s.shown], " ")
+}
+
+priv fn chosen(s: State) -> str {
+    std.text.join([e.name.clone() for e in s.entries if e.selected], " ")
+}
+
+test "paths split and join on Windows, UNC and POSIX roots" {
+    let c = crumbs("C:\\Users\\Me")
+    assert c.len() == 3 && c[0].label == "C:" && c[0].path == "C:\\" && c[2].path == "C:\\Users\\Me"
+    assert parent("C:\\Users") == .Some("C:\\")
+    assert parent("C:\\") == .None
+    assert parent("\\\\srv\\share\\x") == .Some("\\\\srv\\share")
+    assert parent("\\\\srv\\share") == .None
+    assert parent("/w/docs") == .Some("/w") && parent("/") == .None
+    assert join("C:\\", "a") == "C:\\a" && join("C:\\b", "a") == "C:\\b\\a" && join("/w", "a") == "/w/a"
+    assert leaf("C:\\Users\\Me\\x.txt") == "x.txt"
+}
+
+test "sizes, kinds and names" {
+    assert size_text(0) == "0 B" && size_text(1023) == "1023 B" && size_text(1536) == "1.5 KB"
+    assert size_text(1048576) == "1 MB" && size_text(std.u64.MAX).ends_with(" TB")
+    assert kind_text("a.tar.gz", false) == "GZ file" && kind_text(".env", false) == "File"
+    assert kind_text("x.", false) == "File" && kind_text("x.txt", true) == "Folder"
+    assert name_problem("ok.txt") is .None
+    for bad in ["", ".", "..", "a/b", "a\\b", "c:", "x ", "x.", "a*", "tab\t"] { assert name_problem(bad) is .Some(_) }
+}
+
+test "path lists end with two NULs" {
+    assert path_list(["ab", "c"]) == [97, 98, 0, 99, 0, 0]
+}
+
+test "folders come first, hidden files wait, and sorting flips" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Shell.Fake } {
+        let s = sample()?
+        assert names(s) == "Art docs a.md b.txt"
+        send(mut s, .Sort(.Size))
+        assert names(s) == "Art docs b.txt a.md"
+        send(mut s, .Sort(.Size))
+        assert names(s) == "docs Art a.md b.txt" || names(s) == "Art docs a.md b.txt"
+        send(mut s, .Sort(.Name))
+        send(mut s, .ToggleHidden)
+        assert names(s) == "Art docs .env a.md b.txt"
+    }
+}
+
+test "navigation keeps history and a failed visit changes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Shell.Fake } {
+        let s = sample()?
+        send(mut s, .Press { ix: 1, clicks: 2, toggle: false, range: false })
+        assert s.path == "/w/docs" && names(s) == "inner.txt"
+        send(mut s, .Up)
+        assert s.path == "/w" && chosen(s) == "docs"
+        send(mut s, .Back)
+        assert s.path == "/w/docs"
+        send(mut s, .Back)
+        assert s.path == "/w" && s.back.is_empty()
+        send(mut s, .Forward)
+        assert s.path == "/w/docs"
+        send(mut s, .Go("/nowhere"))
+        assert s.path == "/w/docs" && s.failed && names(s) == "inner.txt"
+    }
+}
+
+test "opening a file hands it to the shell" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Shell.Fake } {
+        let s = sample()?
+        send(mut s, .Press { ix: 3, clicks: 2, toggle: false, range: false })
+        assert std.sys.Fs.read_text("/opened")? == "/w/b.txt"
+    }
+}
+
+test "mouse and keyboard selection" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Shell.Fake } {
+        let s = sample()?
+        send(mut s, click(1))
+        send(mut s, .Press { ix: 3, clicks: 1, toggle: false, range: true })
+        assert chosen(s) == "docs a.md b.txt"
+        send(mut s, .Press { ix: 2, clicks: 1, toggle: true, range: false })
+        assert chosen(s) == "docs b.txt"
+        send(mut s, .Move { by: 1000, extend: false, view_h: 60.0 })
+        assert chosen(s) == "b.txt" && s.scroll == 60.0
+        send(mut s, .Move { by: -1, extend: true, view_h: 60.0 })
+        assert chosen(s) == "a.md b.txt"
+        send(mut s, .SelectAll)
+        assert s.selected_count() == 4
+        send(mut s, .Cancel)
+        assert s.selected_count() == 0
+    }
+}
+
+test "filtering deselects what it hides, so delete can't reach it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Shell.Fake } {
+        let s = sample()?
+        send(mut s, .SelectAll)
+        s.filter.set("A.M")
+        s.refilter()
+        assert names(s) == "a.md" && chosen(s) == "a.md"
+        send(mut s, .Delete)
+        send(mut s, .Submit)
+        assert std.sys.Fs.exists("/bin/a.md")? && std.sys.Fs.exists("/w/b.txt")? && std.sys.Fs.exists("/w/docs")?
+        send(mut s, .Cancel)
+        assert names(s) == "Art docs b.txt"
+    }
+}
+
+test "delete waits for the confirmation" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Shell.Fake } {
+        let s = sample()?
+        send(mut s, click(3))
+        send(mut s, .Delete)
+        assert s.modal is .Delete(1) && std.sys.Fs.exists("/w/b.txt")?
+        send(mut s, .Cancel)
+        assert s.modal is .None && std.sys.Fs.exists("/w/b.txt")?
+    }
+}
+
+test "create and rename refuse to overwrite" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Shell.Fake } {
+        let s = sample()?
+        send(mut s, .NewFolder)
+        s.input.set("fresh")
+        send(mut s, .Submit)
+        assert s.modal is .None && chosen(s) == "fresh"
+        send(mut s, .NewFile)
+        s.input.set("b.txt")
+        send(mut s, .Submit)
+        assert s.modal is .NewFile && !s.input_error.is_empty()
+        send(mut s, .Cancel)
+        assert std.sys.Fs.read_text("/w/b.txt")? == "bbb"
+
+        s.select_name("a.md")
+        send(mut s, .Rename)
+        assert s.input.value == "a.md"
+        s.input.set("b.txt")
+        send(mut s, .Submit)
+        assert !s.input_error.is_empty() && std.sys.Fs.read_text("/w/b.txt")? == "bbb"
+        s.input.set("../up.md")
+        send(mut s, .Submit)
+        assert !s.input_error.is_empty()
+        s.input.set("c.md")
+        send(mut s, .Submit)
+        assert s.modal is .None && chosen(s) == "c.md" && std.sys.Fs.read_text("/w/c.md")? == "aaaaa"
+    }
+}
+
+test "copy keeps the source and cut moves it once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Shell.Fake } {
+        let s = sample()?
+        s.select_name("a.md")
+        send(mut s, .Copy)
+        send(mut s, .Go("/w/docs"))
+        send(mut s, .Paste)
+        assert names(s) == "a.md inner.txt" && std.sys.Fs.exists("/w/a.md")? && s.clip.len() == 1
+        s.select_name("inner.txt")
+        send(mut s, .Cut)
+        send(mut s, .Up)
+        send(mut s, .Paste)
+        assert std.sys.Fs.exists("/w/inner.txt")? && !std.sys.Fs.exists("/w/docs/inner.txt")? && s.clip.is_empty()
+    }
+}
+
+/// The window's own routing with an inbox for `on`: the test then feeds `update`, which needs
+/// services an `on` function can't have.
+struct Probe { app: State, inbox: Vec<Msg> = [] }
+
+priv fn probe_draw(p: Probe, mut v: ui.View<Msg>) { draw(p.app, mut v) }
+
+priv fn probe_on(mut p: Probe, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    p.inbox.push(move msg)
+    move cmds
+}
+
+priv fn input(mut w: ui.Scene<Msg>, mut p: Probe, ev: ui.Input) needs { std.sys.Fs, std.sys.Clock, Shell } {
+    w.input_with(mut p, ev, probe_draw, probe_on)
+    p.inbox.reverse()
+    while (try p.inbox.pop()).ok() is .Some(msg) { send(mut p.app, msg.clone()) }
+    w.invalidate()
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(p, mut sh, ui.OutlineText {}, probe_draw)
+}
+
+test "the window routes clicks, wheel, keys and dialogs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Shell.Fake } {
+        let s = sample()?
+        for i in 0..60u64 { std.sys.write_text("/w/f$i.log", "x")? }
+        send(mut s, .Reload)
+        let p = Probe { app: move s }
+        let w = ui.Scene.open<Msg>(1024, 1000.0, 660.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(p, mut sh, ui.OutlineText {}, probe_draw)
+        let list = ui.key("root").child("page").child("body").child("main").child("area").child("list")
+
+        let .Some(r) = w.rect_of(list.index(2)) else { assert false; return }
+        input(mut w, mut p, .Down { x: r.x + 50.0, y: r.y + 10.0 })
+        input(mut w, mut p, .Up { x: r.x + 50.0, y: r.y + 10.0 })
+        assert chosen(p.app) == "a.md"
+
+        input(mut w, mut p, .Key { key: .Down })
+        assert chosen(p.app) == "b.txt"
+        input(mut w, mut p, .Wheel { x: r.x + 50.0, y: r.y + 10.0, dy: 300.0 })
+        assert p.app.scroll == 300.0
+        assert w.rect_of(list.index(2)) is .None && w.rect_of(list.index(12)) is .Some(_)
+        input(mut w, mut p, .Wheel { x: r.x + 50.0, y: r.y + 10.0, dy: 99999.0 })
+        assert w.rect_of(list.index(63)) is .Some(_)
+
+        input(mut w, mut p, .Key { key: .F(2) })
+        assert p.app.modal is .Rename(_)
+        assert w.rect_of(input_id()) is .Some(_) && w.rect_of(address_id()) is .None
+        input(mut w, mut p, .Focus { id: input_id() })
+        input(mut w, mut p, .Commit { text: "z.txt" })
+        assert p.app.input.value == "z.txt"
+        // While the dialog is open the list behind it gets no keys.
+        input(mut w, mut p, .Key { key: .Delete })
+        assert p.app.modal is .Rename(_)
+        input(mut w, mut p, .Key { key: .Enter })
+        assert p.app.modal is .None && std.sys.Fs.read_text("/w/z.txt")? == "bbb"
+
+        // Typing in the filter must not trigger the list's shortcuts.
+        input(mut w, mut p, .Focus { id: filter_id() })
+        input(mut w, mut p, .Commit { text: "z.t" })
+        assert names(p.app) == "z.txt"
+        input(mut w, mut p, .Key { key: .Backspace })
+        assert p.app.path == "/w" && p.app.filter.value == "z."
+    }
+}
+
+/// The focus half of `update`, without its services.
+priv fn focus_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Rename => { s.ask(.Rename("b.txt"), "b.txt"); cmds.focus(input_id()) }
+        .FocusFilter => cmds.focus(filter_id())
+        .EditAddress => { s.editing_address = true; cmds.focus(address_id()) }
+        _ => {}
+    }
+    move cmds
+}
+
+test "Ctrl+F, Ctrl+L and F2 put the caret in their field" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Shell.Fake } {
+        let s = sample()?
+        let w = ui.Scene.open<Msg>(1024, 1000.0, 660.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        w.input_with(mut s, .Key { key: .Char('f'), mods: ui.Mods { cmd: true } }, draw, focus_on)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.focused() == filter_id()
+        w.input_with(mut s, .Key { key: .Char('l'), mods: ui.Mods { cmd: true } }, draw, focus_on)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.focused() == address_id()
+        w.input_with(mut s, .Key { key: .F(2) }, draw, focus_on)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.focused() == input_id()
+    }
+}

@@ -1,0 +1,170 @@
+/// Directory entries, path helpers and the formatting shown in the list.
+namespace file_manager
+
+@derive(Copy, Eq) pub enum SortKey { Name, Modified, Kind, Size }
+
+pub struct Entry {
+    pub name: str
+    /// `name` folded once, so sorting and filtering ignore case cheaply.
+    pub lower: str
+    pub dir: bool
+    pub hidden: bool = false
+    pub size: u64 = 0
+    pub modified: std.time.Timestamp = std.time.Timestamp { ns: 0 }
+    pub when: str = ""
+    pub kind: str = ""
+    pub selected: bool = false
+}
+
+pub struct Crumb { pub label: str, pub path: str }
+
+priv fn is_sep(b: u8) -> bool { b == '\\' || b == '/' }
+
+/// The separator `path` already uses: `\` for drive and UNC paths, `/` otherwise.
+priv fn separator(path: str) -> str {
+    if path.contains("\\") || path.contains(":") { "\\" } else { "/" }
+}
+
+pub fn join(dir: str, name: str) -> str {
+    if dir.len() > 0 && is_sep(dir.byte(dir.len() - 1)) { return "$dir$name" }
+    let sep = separator(dir)
+    "$dir$sep$name"
+}
+
+/// Every folder from the root of `path` down to `path` itself.
+pub fn crumbs(path: str) -> Vec<Crumb> {
+    let out: Vec<Crumb> = []
+    let n = path.len()
+    let i: u64 = 0
+    let unc = n > 2 && is_sep(path.byte(0)) && is_sep(path.byte(1))
+    if unc {
+        // `\\server\share` is one root: neither part can be listed alone.
+        i = 2
+        while i < n && !is_sep(path.byte(i)) { i += 1 }
+        if i < n { i += 1 }
+        while i < n && !is_sep(path.byte(i)) { i += 1 }
+        out.push(Crumb { label: path[0..i].clone(), path: path[0..i].clone() })
+    } else if n > 0 && is_sep(path.byte(0)) {
+        out.push(Crumb { label: "/", path: path[0..1].clone() })
+    }
+    while i < n {
+        while i < n && is_sep(path.byte(i)) { i += 1 }
+        let start = i
+        while i < n && !is_sep(path.byte(i)) { i += 1 }
+        if i > start {
+            let label = path[start..i].clone()
+            let full = path[0..i].clone()
+            if label.ends_with(":") { full.push("\\") }
+            out.push(Crumb { label: move label, path: move full })
+        }
+    }
+    out
+}
+
+/// The folder above `path`, or `.None` at a root.
+pub fn parent(path: str) -> Option<str> {
+    let all = crumbs(path)
+    if all.len() < 2 { return .None }
+    .Some(all[all.len() - 2].path.clone())
+}
+
+pub fn leaf(path: str) -> str {
+    let all = crumbs(path)
+    if all.is_empty() { return path.clone() }
+    all[all.len() - 1].label.clone()
+}
+
+/// Why `name` can't be a file name on Windows, or `.None` when it can.
+pub fn name_problem(name: str) -> Option<str> {
+    if name.is_empty() { return .Some("Enter a name") }
+    if name == "." || name == ".." { return .Some("That name is reserved") }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let bad = b < 32 || is_sep(b) || b == ':' || b == '*' || b == '?' || b == '"' || b == '<' || b == '>' || b == '|'
+        if bad { return .Some("A name can't contain \\ / : * ? \" < > |") }
+    }
+    let last = name.byte(name.len() - 1)
+    if last == ' ' || last == '.' { return .Some("A name can't end with a space or a dot") }
+    .None
+}
+
+pub fn size_text(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let units: [str; 4] = ["KB", "MB", "GB", "TB"]
+    let unit: u64 = 0
+    let scale: u64 = 1024
+    while unit < 3 && bytes / scale >= 1024 {
+        scale *= 1024
+        unit += 1
+    }
+    let whole = bytes / scale
+    let tenth = (bytes % scale) * 10 / scale
+    let name = units[unit]
+    if whole >= 100 || tenth == 0 { "$whole $name" } else { "$whole.$tenth $name" }
+}
+
+pub fn kind_text(name: str, dir: bool) -> str {
+    if dir { return "Folder" }
+    let dot: u64 = name.len()
+    for i in 1..name.len() { if name.byte(i) == '.' { dot = i } }
+    if dot + 1 >= name.len() { return "File" }
+    let ext = std.text.upper(name[dot + 1..name.len()])
+    "$ext file"
+}
+
+/// Folders first, then `key`; equal keys fall back to the name.
+pub fn compare(a: Entry, b: Entry, key: SortKey, desc: bool) -> Ordering {
+    if a.dir != b.dir { return if a.dir { .Less } else { .Greater } }
+    let by_name = std.text.cmp(a.lower, b.lower)
+    let first: Ordering = match key {
+        .Name => by_name
+        .Modified => a.modified.ns.cmp(b.modified.ns)
+        .Kind => std.text.cmp(a.kind, b.kind)
+        .Size => a.size.cmp(b.size)
+    }
+    let order = if first is .Equal { by_name } else { first }
+    if !desc { return order }
+    match order { .Less => .Greater, .Equal => .Equal, .Greater => .Less }
+}
+
+/// Lists `dir`. An entry whose metadata can't be read is still shown, without size or date.
+pub fn read_dir(dir: str) -> Vec<Entry> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let found = std.sys.Fs.list(dir)?
+    let out = Vec.with_capacity<Entry>(found.len())
+    for item in found {
+        let e = Entry {
+            name: item.name.clone()
+            lower: std.text.lower(item.name)
+            dir: item.kind is .Dir
+            hidden: item.hidden || item.name.starts_with(".")
+        }
+        let full = std.path.OsPath.from_str(join(dir, item.name))
+        if (try std.sys.Fs.stat_follow_os(full)).ok() is .Some(st) {
+            e.dir = st.kind is .Dir
+            e.modified = st.modified
+            if !e.dir { e.size = st.len }
+            if (try std.time.local(st.modified)).ok() is .Some(at) {
+                e.when = std.time.format_civil(at, "%Y-%m-%d %H:%M")
+            }
+        }
+        e.kind = kind_text(item.name, e.dir)
+        out.push(move e)
+    }
+    out
+}
+
+pub fn io_text(e: std.sys.IoError) -> str {
+    let why = match e.kind {
+        .NotFound => "not found"
+        .Denied | .NotPermitted => "access denied"
+        .Exists => "already exists"
+        .NotDir => "not a folder"
+        .IsDir => "is a folder"
+        .NotEmpty => "folder is not empty"
+        .Invalid => "invalid name or path"
+        .TimedOut => "timed out"
+        .Other(code) => "error $code"
+        _ => "failed"
+    }
+    "${leaf(e.path)}: $why"
+}
