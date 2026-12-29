@@ -118,9 +118,10 @@ test "mouse and keyboard selection" {
         assert chosen(s) == "docs a.md b.txt"
         send(mut s, .Press { ix: 2, clicks: 1, toggle: true, range: false })
         assert chosen(s) == "docs b.txt"
-        send(mut s, .Move { by: 1000, extend: false, view_h: 60.0 })
+        s.view_h = 60.0
+        send(mut s, .Move { by: 1000, extend: false })
         assert chosen(s) == "b.txt" && s.scroll == 60.0
-        send(mut s, .Move { by: -1, extend: true, view_h: 60.0 })
+        send(mut s, .Move { by: -1, extend: true })
         assert chosen(s) == "a.md b.txt"
         send(mut s, .SelectAll)
         assert s.selected_count() == 4
@@ -266,11 +267,109 @@ test "the window routes clicks, wheel, keys and dialogs" {
     }
 }
 
+priv fn press(mut w: ui.Scene<Msg>, mut p: Probe, ch: u32) needs { std.sys.Fs, std.sys.Clock, Shell } {
+    input(mut w, mut p, .Key { key: .Char(ch) })
+}
+
+test "marks survive moving, and actions fall back to the cursor" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Shell.Fake } {
+        let s = sample()?
+        // Art docs a.md b.txt, with the cursor on Art and nothing selected.
+        send(mut s, .Mark)
+        send(mut s, .Move { by: 1, extend: false })
+        send(mut s, .Mark)
+        assert chosen(s) == "Art a.md" && s.cursor == 3
+        send(mut s, .Move { by: -1, extend: false })
+        send(mut s, .Mark)
+        assert chosen(s) == "Art"
+        send(mut s, .Cancel)
+        send(mut s, .Move { by: -1, extend: false })
+        assert chosen(s) == "a.md"
+        // The row a move selected becomes the first mark instead of being unmarked.
+        send(mut s, .Mark)
+        send(mut s, .Mark)
+        assert chosen(s) == "a.md b.txt"
+        send(mut s, .Cancel)
+        send(mut s, .Copy)
+        assert s.clip.len() == 1 && s.clip[0] == "/w/b.txt"
+    }
+}
+
+test "the cursor follows its file and the folder just left" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Shell.Fake } {
+        let s = sample()?
+        for i in 0..40u64 { std.sys.Fs.make_dir_all("/w/a$i")? }
+        send(mut s, .Reload)
+        s.view_h = 90.0
+        s.select_name("docs")
+        send(mut s, .OpenCursor)
+        assert s.path == "/w/docs" && s.scroll == 0.0
+        send(mut s, .Back)
+        assert chosen(s) == "docs" && s.scroll > 0.0
+        s.select_name("a.md")
+        send(mut s, .Sort(.Size))
+        send(mut s, .ToggleHidden)
+        assert s.cursor_name() == "a.md"
+    }
+}
+
+test "single keys drive the window without a mouse" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Shell.Fake } {
+        let s = sample()?
+        s.places = [Place { label: "Docs", path: "/w/docs", icon: "doc" }]
+        let p = Probe { app: move s }
+        let w = ui.Scene.open<Msg>(1024, 1000.0, 660.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(p, mut sh, ui.OutlineText {}, probe_draw)
+        press(mut w, mut p, 'j')
+        assert chosen(p.app) == "docs"
+        press(mut w, mut p, 'l')
+        assert p.app.path == "/w/docs"
+        press(mut w, mut p, 'h')
+        assert p.app.path == "/w" && chosen(p.app) == "docs"
+        press(mut w, mut p, '1')
+        assert p.app.path == "/w/docs"
+        input(mut w, mut p, .Key { key: .Char('H'), mods: ui.Mods { shift: true } })
+        assert p.app.path == "/w"
+        input(mut w, mut p, .Key { key: .Char('G'), mods: ui.Mods { shift: true } })
+        assert chosen(p.app) == "b.txt"
+
+        input(mut w, mut p, .Key { key: .Char('?'), mods: ui.Mods { shift: true } })
+        assert p.app.modal is .Help
+        press(mut w, mut p, 'g')
+        assert chosen(p.app) == "b.txt"
+        input(mut w, mut p, .Key { key: .Escape })
+        assert p.app.modal is .None
+
+        // Enter on a focused Cancel button must not confirm.
+        press(mut w, mut p, 'd')
+        assert p.app.modal is .Delete(1)
+        let buttons = ui.key("root").child("modal").child("center").child("panel").child("buttons")
+        input(mut w, mut p, .Focus { id: buttons.child("Cancel") })
+        assert w.focused() == buttons.child("Cancel")
+        input(mut w, mut p, .Key { key: .Enter })
+        assert p.app.modal is .None && std.sys.Fs.exists("/w/b.txt")?
+        press(mut w, mut p, 'd')
+        press(mut w, mut p, 'y')
+        assert p.app.modal is .None && std.sys.Fs.exists("/bin/b.txt")?
+
+        // Letters typed in the filter stay there; Escape clears it.
+        input(mut w, mut p, .Focus { id: filter_id() })
+        press(mut w, mut p, 'd')
+        assert p.app.modal is .None && names(p.app) == "docs a.md"
+        input(mut w, mut p, .Key { key: .Escape })
+        assert p.app.filter.value.is_empty() && names(p.app) == "Art docs a.md"
+    }
+}
+
 /// The focus half of `update`, without its services.
 priv fn focus_on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     match msg {
         .Rename => { s.ask(.Rename("b.txt"), "b.txt"); cmds.focus(input_id()) }
         .FocusFilter => cmds.focus(filter_id())
+        .LeaveFilter(_) => cmds.focus(ui.Id.none())
+        .Move { by, .. } => { s.cursor = (s.cursor.to_i64() + by).to_u64() }
         .EditAddress => { s.editing_address = true; cmds.focus(address_id()) }
         _ => {}
     }
@@ -287,6 +386,16 @@ test "Ctrl+F, Ctrl+L and F2 put the caret in their field" {
         w.input_with(mut s, .Key { key: .Char('f'), mods: ui.Mods { cmd: true } }, draw, focus_on)
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
         assert w.focused() == filter_id()
+        // Enter hands the keyboard back, so letters are commands again.
+        w.input_with(mut s, .Key { key: .Enter }, draw, focus_on)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.focused().is_none()
+        w.input_with(mut s, .Key { key: .Char('j') }, draw, focus_on)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert s.cursor == 1 && s.filter.value.is_empty()
+        w.input_with(mut s, .Key { key: .Char('/') }, draw, focus_on)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        assert w.focused() == filter_id() && s.filter.value.is_empty()
         w.input_with(mut s, .Key { key: .Char('l'), mods: ui.Mods { cmd: true } }, draw, focus_on)
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
         assert w.focused() == address_id()

@@ -7,14 +7,22 @@ blood build -o files.exe   # then: files.exe [folder]
 blood test
 ```
 
+Everything works from the keyboard; `?` lists the keys in the app.
+
 | Key | Does |
 |---|---|
-| Enter, Backspace, Alt+Left/Right | open, up, back/forward |
-| Ctrl+L, Ctrl+F | edit the path, filter this folder |
-| Ctrl+C / X / V, Del, F2 | copy, cut, paste, delete (Recycle Bin), rename |
-| Ctrl+N, Ctrl+Shift+N | new file, new folder |
-| Ctrl+A, Shift/Ctrl+click | select several |
-| Ctrl+H, F5 | hidden files, reload |
+| `j` `k`, `g` `G`, Ctrl+D/U | down/up, top/bottom, half a page |
+| `h` `l`, `H` `L` | up a folder/open, back/forward |
+| `1`-`9`, `0` | sidebar places |
+| Space, `J` `K`, `a` | mark and step down, extend, select all |
+| `y` `x` `p`, `r`, `d` | copy, cut, paste, rename, delete (Recycle Bin) |
+| `n` `N` | new file, new folder |
+| `/`, `:` | filter this folder (Enter returns to the list), edit the path |
+| `s` `S`, `.`, `R` | next sort/reverse, hidden files, reload |
+| Esc | clear the filter, then the selection |
+
+With nothing selected, actions apply to the outlined cursor row. Arrows, Enter, Backspace,
+Alt+arrows, Del, F2, F5 and Ctrl+A/C/X/V/F/L/H/N work too.
 
 - `files.blood`: listing, sorting, path helpers
 - `shell.blood`: the Windows shell calls (open, copy, move, recycle)

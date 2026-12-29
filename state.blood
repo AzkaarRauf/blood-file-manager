@@ -12,6 +12,7 @@ pub enum Modal {
     Rename { old: str }
     Delete { count: u64 }
     Menu { x: f32, y: f32, on_item: bool }
+    Help
 }
 
 pub enum Msg {
@@ -25,15 +26,22 @@ pub enum Msg {
     Press { ix: u64, clicks: u32, toggle: bool, range: bool }
     Menu { ix: Option<u64>, x: f32, y: f32 }
     ClearSelection
-    /// Keyboard movement by `by` rows, in a list `view_h` points tall.
-    Move { by: i64, extend: bool, view_h: f32 }
+    /// Keyboard movement by `by` rows.
+    Move { by: i64, extend: bool }
+    /// Marks or unmarks the cursor's row and steps down.
+    Mark
+    /// Opens the cursor's row, whatever is selected.
+    OpenCursor
     SelectAll
     OpenSelected
-    Wheel { dy: f32, view_h: f32 }
+    Wheel { dy: f32 }
     Sort { key: SortKey }
     ToggleHidden
     Filter { change: ui.FieldChange }
     FocusFilter
+    /// Gives the keyboard back to the list; `clear` drops the filter too.
+    LeaveFilter { clear: bool }
+    Help
     EditAddress
     Address { change: ui.FieldChange }
     NewFolder
@@ -57,7 +65,11 @@ pub struct State {
     /// Rows in `shown`: where the keyboard is, and where a Shift selection started.
     pub cursor: u64 = 0
     pub anchor: u64 = 0
+    /// Set by `Mark`: moving the cursor then leaves the selection alone.
+    pub marking: bool = false
     pub scroll: f32 = 0.0
+    /// How tall the list is on screen; the window loop keeps it current.
+    pub view_h: f32 = 480.0
     pub back: Vec<str> = []
     pub forward: Vec<str> = []
     pub sort: SortKey = .Name
@@ -111,8 +123,27 @@ fn State.resort(mut s: State) {
     s.entries.sort_by { a, b => compare(a, b, key, desc) }
 }
 
-fn State.select_only(mut s: State, row: u64) {
+fn State.deselect(mut s: State) {
     for e in mut s.entries { e.selected = false }
+    s.marking = false
+}
+
+/// With nothing selected, an action applies to the row the cursor is on.
+fn State.adopt_cursor(mut s: State) {
+    if s.selected_count() == 0 { s.select_only(s.cursor) }
+}
+
+fn State.cursor_name(s: State) -> str {
+    if s.cursor < s.shown.len() { s.entries[s.shown[s.cursor]].name.clone() } else { "" }
+}
+
+/// Puts the cursor back on `name` after the rows changed, leaving the selection alone.
+fn State.restore_cursor(mut s: State, name: str) {
+    for row in 0..s.shown.len() { if s.entries[s.shown[row]].name == name { s.cursor = row; s.anchor = row } }
+}
+
+fn State.select_only(mut s: State, row: u64) {
+    s.deselect()
     if row < s.shown.len() {
         let at = s.shown[row]
         s.entries[at].selected = true
@@ -123,7 +154,7 @@ fn State.select_only(mut s: State, row: u64) {
 
 fn State.select_range(mut s: State, row: u64) {
     if row >= s.shown.len() { return }
-    for e in mut s.entries { e.selected = false }
+    s.deselect()
     let from = if s.anchor < row { s.anchor } else { row }
     let to = if s.anchor < row { row } else { s.anchor }
     for i in from..=to {
@@ -133,11 +164,12 @@ fn State.select_range(mut s: State, row: u64) {
     s.cursor = row
 }
 
-/// Selects the row called `name`, if it is on screen.
+/// Selects the row called `name` and scrolls to it, if it is listed.
 fn State.select_name(mut s: State, name: str) {
     for row in 0..s.shown.len() {
         if s.entries[s.shown[row]].name == name {
             s.select_only(row)
+            s.reveal_cursor()
             return
         }
     }
@@ -148,7 +180,8 @@ pub fn max_scroll(rows: u64, view_h: f32) -> f32 {
     if most > 0.0 { most } else { 0.0 }
 }
 
-fn State.reveal_cursor(mut s: State, view_h: f32) {
+fn State.reveal_cursor(mut s: State) {
+    let view_h = s.view_h
     let top = s.cursor.to_f32() * ROW_H
     if top < s.scroll { s.scroll = top }
     if top + ROW_H > s.scroll + view_h { s.scroll = top + ROW_H - view_h }
@@ -179,12 +212,12 @@ fn State.load(mut s: State, path: str) -> bool needs { std.sys.Fs, std.sys.Clock
 fn State.reload(mut s: State) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let chosen: Set<str> = Set.new()
     for e in s.entries { if e.selected { let _ = chosen.insert(e.name.clone()) } }
-    let at = if s.cursor < s.shown.len() { s.entries[s.shown[s.cursor]].name.clone() } else { "" }
+    let at = s.cursor_name()
     let path = s.path.clone()
     if !s.load(path) { return false }
     for e in mut s.entries { e.selected = chosen.contains(e.name) }
     s.refilter()
-    for row in 0..s.shown.len() { if s.entries[s.shown[row]].name == at { s.cursor = row; s.anchor = row } }
+    s.restore_cursor(at)
     true
 }
 
@@ -195,6 +228,7 @@ fn State.show(mut s: State, path: str) -> bool needs { std.sys.Fs, std.sys.Clock
     if !s.load(path) { s.filter.set(old); return false }
     s.cursor = 0
     s.anchor = 0
+    s.marking = false
     s.scroll = 0.0
     s.editing_address = false
     s.say("")
@@ -223,6 +257,7 @@ fn State.step_history(mut s: State, forward: bool) needs { std.sys.Fs, std.sys.C
     if next is .Some(to) {
         // A folder deleted since is dropped from the history.
         if s.show(to) {
+            if parent(from) == .Some(to.clone()) { s.select_name(leaf(from)) }
             if forward { s.back.push(move from) } else { s.forward.push(move from) }
         }
     }
@@ -325,6 +360,20 @@ fn State.toggle(mut s: State, row: u64) {
     s.anchor = row
 }
 
+/// Marks the cursor's row and steps down. The row a plain move selected becomes the first mark;
+/// after that, marking the same row again unmarks it.
+fn State.mark(mut s: State) {
+    if s.cursor >= s.shown.len() { return }
+    let row = s.cursor
+    let at = s.shown[row]
+    let first = !s.marking && s.entries[at].selected && s.selected_count() == 1
+    if !first { s.toggle(row) }
+    s.marking = true
+    if row + 1 < s.shown.len() { s.cursor = row + 1 }
+    s.anchor = s.cursor
+    s.reveal_cursor()
+}
+
 pub fn filter_id() -> ui.Id { ui.key("root").child("page").child("bar").child("filter") }
 pub fn address_id() -> ui.Id { ui.key("root").child("page").child("bar").child("address") }
 pub fn input_id() -> ui.Id { ui.key("root").child("modal").child("center").child("panel").child("input") }
@@ -353,32 +402,43 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
         .Menu { ix, x, y } => {
             if ix is .Some(row) {
                 if row < s.shown.len() && !s.entries[s.shown[row]].selected { s.select_only(row) }
-            } else { for e in mut s.entries { e.selected = false } }
+            } else { s.deselect() }
             s.modal = .Menu { x, y, on_item: ix is .Some(_) }
         }
-        .ClearSelection => { for e in mut s.entries { e.selected = false } }
-        .Move { by, extend, view_h } => {
+        .ClearSelection => s.deselect()
+        .Move { by, extend } => {
             if !s.shown.is_empty() {
                 let last = s.shown.len().to_i64() - 1
                 let to = std.num.clamp(s.cursor.to_i64().saturating_add(by), 0, last)
-                // The first arrow key selects the row the cursor is already on.
-                if s.selected_count() == 0 && (by == 1 || by == -1) { to = s.cursor.to_i64() }
-                if extend { s.select_range(to.to_u64()) } else { s.select_only(to.to_u64()) }
-                s.reveal_cursor(view_h)
+                if extend { s.select_range(to.to_u64()) }
+                else if s.marking && s.selected_count() > 0 { s.cursor = to.to_u64(); s.anchor = s.cursor }
+                else { s.select_only(to.to_u64()) }
+                s.reveal_cursor()
             }
         }
-        .SelectAll => { for row in s.shown { s.entries[row].selected = true } }
-        .OpenSelected => s.open_selected()
-        .Wheel { dy, view_h } => {
-            s.scroll = std.num.clamp(s.scroll + dy, 0.0, max_scroll(s.shown.len(), view_h))
+        .Mark => s.mark()
+        .OpenCursor => { s.select_only(s.cursor); s.open_selected() }
+        .SelectAll => { for row in s.shown { s.entries[row].selected = true }; s.marking = true }
+        .OpenSelected => { s.adopt_cursor(); s.open_selected() }
+        .Wheel { dy } => {
+            s.scroll = std.num.clamp(s.scroll + dy, 0.0, max_scroll(s.shown.len(), s.view_h))
         }
         .Sort(key) => {
             s.desc = key == s.sort && !s.desc
             s.sort = key
+            let at = s.cursor_name()
             s.resort()
             s.refilter()
+            s.restore_cursor(at)
+            s.reveal_cursor()
         }
-        .ToggleHidden => { s.show_hidden = !s.show_hidden; s.refilter() }
+        .ToggleHidden => {
+            let at = s.cursor_name()
+            s.show_hidden = !s.show_hidden
+            s.refilter()
+            s.restore_cursor(at)
+            s.reveal_cursor()
+        }
         .Filter(change) => {
             let _ = s.filter.apply_change(change)
             s.cursor = 0
@@ -386,7 +446,18 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
             s.scroll = 0.0
             s.refilter()
         }
-        .FocusFilter => cmds.focus(filter_id())
+        .FocusFilter => { s.editing_address = false; cmds.focus(filter_id()) }
+        .LeaveFilter(clear) => {
+            if clear && !s.filter.value.is_empty() {
+                let at = s.cursor_name()
+                s.filter.set("")
+                s.refilter()
+                s.restore_cursor(at)
+                s.reveal_cursor()
+            }
+            cmds.focus(ui.Id.none())
+        }
+        .Help => { s.modal = .Help }
         .EditAddress => {
             s.editing_address = true
             s.address.set(s.path)
@@ -397,6 +468,7 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
         .NewFolder => { s.ask(.NewFolder, "New folder"); cmds.focus(input_id()) }
         .NewFile => { s.ask(.NewFile, "New file.txt"); cmds.focus(input_id()) }
         .Rename => {
+            s.adopt_cursor()
             if s.selected_count() == 1 {
                 let old = leaf(s.selected_paths()[0])
                 s.ask(.Rename(old.clone()), old)
@@ -404,6 +476,7 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
             }
         }
         .Delete => {
+            s.adopt_cursor()
             let count = s.selected_count()
             if count > 0 { s.ask(.Delete(count), "") }
         }
@@ -419,11 +492,11 @@ pub fn update(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<M
                 if !(s.modal is .None) { s.modal = .None }
                 else if s.editing_address { s.editing_address = false }
                 else if !s.filter.value.is_empty() { s.filter.set(""); s.refilter() }
-                else { for e in mut s.entries { e.selected = false } }
+                else { s.deselect() }
             }
         }
-        .Copy => s.set_clip(false)
-        .Cut => s.set_clip(true)
+        .Copy => { s.adopt_cursor(); s.set_clip(false) }
+        .Cut => { s.adopt_cursor(); s.set_clip(true) }
         .Paste => s.paste()
     }
     move cmds

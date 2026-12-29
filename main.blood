@@ -29,6 +29,7 @@ fn run() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env, Sh
         match move pump {
             .Done => break
             .Draw => {
+                s.view_h = list_height(scene.draft.height())
                 draw(s, mut scene.draft)
                 let (next_driver, next_pump) = ui.engine.RunDriver.after_draw(move driver, mut window, mut scene, 16)
                 driver = move next_driver
