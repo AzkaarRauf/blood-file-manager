@@ -36,6 +36,9 @@ extern service Win32 {
     fn logical_drives() -> u32 = "GetLogicalDrives"
     /// Appending "" changes nothing and returns the buffer's address, which `FileOp` needs.
     fn append(@ptr mut into: [u16], @ptr text: [u16]) -> u64 = "lstrcatW"
+    /// These two come from `ui`'s own Windows host.
+    fn window_of(host: u64) -> u64 = "blood_win_hwnd_for_host"
+    fn set_title_bar(hwnd: u64, height: f32, flags: u32, @ptr controls: [f32], count: u32) -> u32 = "blood_win_set_titlebar"
 }
 
 const FO_MOVE: u32 = 1
@@ -49,6 +52,16 @@ const FOF_NOCONFIRMMKDIR: u16 = 0x200
 const FOF_WANTNUKEWARNING: u16 = 0x4000
 /// `DE_OPCANCELLED` and `ERROR_CANCELLED`.
 const CANCELLED: [u32; 2] = [0x75, 1223]
+
+/// `BLOOD_WIN_TITLEBAR_SYSMENU`: the top left corner, where the logo is, opens the window menu.
+const TITLE_BAR_MENU: u32 = 2
+
+/// Makes the top `height` points of the window its title bar, except `controls`, which gets clicks.
+fn fit_title_bar(window: ui.Window, height: f32, controls: ui.Rect) needs { Win32 } {
+    let hwnd = Win32.window_of(window.host_handle())
+    if hwnd == 0 { return }
+    let _ = Win32.set_title_bar(hwnd, height, TITLE_BAR_MENU, [controls.x, controls.y, controls.w, controls.h], 1)
+}
 
 priv fn keep<T>(_v: T) {}
 

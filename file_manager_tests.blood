@@ -267,6 +267,25 @@ test "the window routes clicks, wheel, keys and dialogs" {
     }
 }
 
+test "every control in the title bar gets clicks, and the rest drags the window" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Shell.Fake } {
+        for width in [900.0f32, 1100.0, 2560.0] {
+            let p = Probe { app: sample()? }
+            let w = ui.Scene.open<Msg>(1024, width, 660.0)
+            w.prefer(.Instant)
+            let sh = ui.FakeShell {}
+            let _ = w.step_with(p, mut sh, ui.OutlineText {}, probe_draw)
+            let bar = ui.key("root").child("page").child("bar")
+            let area = bar_controls(width)
+            for id in [bar.child("back"), bar.child("reload"), bar.child("crumbs"), filter_id()] {
+                let .Some(r) = w.rect_of(id) else { assert false; return }
+                assert r.w > 30.0 && r.x >= area.x && r.x + r.w <= area.x + area.w && r.y + r.h <= area.h
+            }
+            assert area.x + area.w == width - CAPTION_W - DRAG_W
+        }
+    }
+}
+
 priv fn press(mut w: ui.Scene<Msg>, mut p: Probe, ch: u32) needs { std.sys.Fs, std.sys.Clock, Shell } {
     input(mut w, mut p, .Key { key: .Char(ch) })
 }

@@ -1,7 +1,14 @@
 /// Draws the state. Nothing here changes it: clicks and keys become messages.
 namespace file_manager
 
-const BAR_H: f32 = 52.0
+/// The bar is also the window's title bar.
+const BAR_H: f32 = 44.0
+const BAR_PAD: f32 = 10.0
+const BRAND_W: f32 = 76.0
+/// The minimize, maximize and close buttons, which `ui` draws over the bar's right end.
+const CAPTION_W: f32 = 138.0
+/// Kept empty beside them, to drag the window by.
+const DRAG_W: f32 = 40.0
 const TOOLS_H: f32 = 40.0
 const HEAD_H: f32 = 28.0
 const STATUS_H: f32 = 28.0
@@ -113,9 +120,51 @@ fn draw_crumbs(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+/// The part of the bar that holds controls in a window `w` points wide; the rest drags the window.
+fn bar_controls(w: f32) -> ui.Rect {
+    let x = BAR_PAD + BRAND_W
+    ui.Rect.new(x, 0.0, std.num.max(w - x - CAPTION_W - DRAG_W, 0.0), BAR_H)
+}
+
+/// The app icon, as `assets/make_icon.py` draws it on its 64-unit grid.
+fn draw_logo(mut v: ui.View<Msg>, size: f32) {
+    let u = size / 64.0
+    let back = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x8f1424, 1.0)), radius: 6.0 * u })
+    let front = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xdb3543, 1.0)), radius: 7.0 * u })
+    let parts: [(str, ui.StyleId, ui.Rect); 3] = [
+        ("tab", back, ui.Rect.new(4.0, 8.0, 28.0, 22.0)),
+        ("back", back, ui.Rect.new(4.0, 14.0, 56.0, 36.0)),
+        ("front", front, ui.Rect.new(4.0, 21.0, 56.0, 36.0)),
+    ]
+    v.stack("logo", ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        for part in parts {
+            let r = part.2
+            let at = v.style(ui.Style { pad: ui.Insets { left: r.x * u, top: r.y * u, right: 0.0, bottom: 0.0 } })
+            v.col(part.0, ui.Box { style: at, h: .Fill }) { mut v =>
+                v.rect("fill", ui.Box { style: part.1, w: .Fixed(r.w * u), h: .Fixed(r.h * u) })
+            }
+        }
+        // Circles growing from the tip down make the drop.
+        v.canvas_static("drop", ui.Size { w: size, h: size }) { mut c =>
+            for i in 1..=16u64 {
+                let t = i.to_f32() / 16.0
+                let y = (23.0 + 19.5 * t) * u
+                let dot = ui.canvas.StrokeStyle { width: 19.0 * t * u, ink: ui.Color.from_rgb(0xffffff, 1.0), caps: ui.CAP_ROUND }
+                c.line(ui.canvas.Pt.new(32.0 * u - 0.01, y), ui.canvas.Pt.new(32.0 * u + 0.01, y), dot)
+            }
+        }
+    }
+    v.decorative()
+}
+
 fn draw_bar(s: State, mut v: ui.View<Msg>) {
-    let st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 9.0) })
+    let st = v.style(ui.Style { pad: ui.Insets.xy(BAR_PAD, 5.0) })
+    let name = v.style(sized(13.0, ui.FACE_SEMIBOLD, look().text))
     v.row("bar", ui.Box { style: st, h: .Fixed(BAR_H), gap: 4.0, align: .Center }) { mut v =>
+        v.row("brand", ui.Box { w: .Fixed(BRAND_W), h: .Fill, gap: 8.0, align: .Center }) { mut v =>
+            draw_logo(mut v, 22.0)
+            v.text("name", "Files", name)
+        }
         icon_button(mut v, "back", "Back", "arrow.left", !s.back.is_empty(), .Back)
         icon_button(mut v, "forward", "Forward", "arrow.right", !s.forward.is_empty(), .Forward)
         icon_button(mut v, "up", "Up", "arrow.up", parent(s.path) is .Some(_), .Up)
@@ -125,12 +174,13 @@ fn draw_bar(s: State, mut v: ui.View<Msg>) {
             v.text_field("address", "Path", s.address, ui.FieldSpec { style: st }) { move change => .Address(move change) }
         } else { draw_crumbs(s, mut v) }
         let st = field_style(mut v, filter_id())
-        v.text_field("filter", "Filter ( / )", s.filter, ui.FieldSpec { w: .Fixed(200.0), style: st }) { move change => .Filter(move change) }
+        v.text_field("filter", "Filter ( / )", s.filter, ui.FieldSpec { w: .Fixed(180.0), style: st }) { move change => .Filter(move change) }
         // These belong to the field, so they win over the list's keys while it has the caret.
         v.on_key(.Enter, ui.Mods {}, .LeaveFilter(false))
         v.on_key(.Tab, ui.Mods {}, .LeaveFilter(false))
         v.on_key(.Tab, ui.Mods { shift: true }, .LeaveFilter(false))
         v.on_key(.Escape, ui.Mods {}, .LeaveFilter(true))
+        v.rect("caption", ui.Box { w: .Fixed(DRAG_W + CAPTION_W - BAR_PAD), h: .Fill })
     }
 }
 

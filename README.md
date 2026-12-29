@@ -1,4 +1,4 @@
-# Files
+# <img src="assets/logo.png" width="40" alt=""> Files
 
 A file manager for Windows, written in [Blood](https://github.com/anomalyco/blood) 0.0.26.
 
@@ -29,3 +29,4 @@ Alt+arrows, Del, F2, F5 and Ctrl+A/C/X/V/F/L/H/N work too.
 - `state.blood`: state, messages and `update`
 - `view.blood`: drawing and shortcuts
 - `main.blood`: the window loop
+- `assets/make_icon.py`: draws the app icon (`files.ico`, `logo.png`)

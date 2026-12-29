@@ -18,12 +18,14 @@ fn start() -> State needs { std.sys.Fs, std.sys.Clock, std.sys.Env, Shell } {
 
 /// The loop of `ui.Window.run_with`, written out: Blood 0.0.26 refuses to pass that function an
 /// `on` block that needs services, and `update` needs the file system.
-fn run() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env, Shell } {
-    let window = ui.Window.open(1000.0, 660.0, "Files", .Dark, .Standard { min_w_pt: 900.0, min_h_pt: 400.0 })
+fn run() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env, Shell, Win32 } {
+    // `unified_toolbar` drops the native title bar; `draw_bar` takes its place.
+    let window = ui.Window.open(1100.0, 680.0, "Files", .Dark, .Standard { unified_toolbar: true, min_w_pt: 900.0, min_h_pt: 400.0 })
     if !window.is_open() { return 2 }
     defer window.close()
-    let scene = ui.Scene.new<Msg>(1000.0, 660.0)
+    let scene = ui.Scene.new<Msg>(1100.0, 680.0)
     let s = start()
+    let bar_w: f32 = 0.0
     let (driver, pump) = ui.engine.RunDriver.begin(mut window, mut scene, 16)
     loop {
         match move pump {
@@ -31,6 +33,10 @@ fn run() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Env, Sh
             .Draw => {
                 s.view_h = list_height(scene.draft.height())
                 draw(s, mut scene.draft)
+                if scene.draft.width() != bar_w {
+                    bar_w = scene.draft.width()
+                    fit_title_bar(window, BAR_H, bar_controls(bar_w))
+                }
                 let (next_driver, next_pump) = ui.engine.RunDriver.after_draw(move driver, mut window, mut scene, 16)
                 driver = move next_driver
                 pump = move next_pump
